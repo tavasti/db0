@@ -35,17 +35,27 @@ export interface Db0PiExtensionOptions {
 }
 
 /**
- * Pi ExtensionAPI shape (subset we use).
+ * Pi ExtensionAPI shape (Pi 0.80.x+).
  * We don't import Pi types to avoid a hard dependency.
  */
 interface PiExtensionAPI {
   registerTool(def: {
     name: string;
+    label: string;
     description: string;
-    inputSchema: Record<string, unknown>;
-    execute: (args: Record<string, unknown>) => Promise<string>;
+    parameters: Record<string, unknown>;
+    execute: (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate: ((result: { content: { type: string; text: string }[] }) => void) | undefined,
+      ctx: Record<string, unknown>,
+    ) => Promise<{ content: { type: string; text: string }[] }>;
   }): void;
-  on(event: string, handler: (...args: unknown[]) => void | Promise<void>): void;
+  on(
+    event: string,
+    handler: (event: Record<string, unknown>, ctx: Record<string, unknown>) => void | Promise<void>,
+  ): void;
 }
 
 export async function createDb0PiExtension(
@@ -60,6 +70,14 @@ export async function createDb0PiExtension(
 
   const backend = options.backend ?? await createSqliteBackend({ dbPath });
   const consolidateFn = options.consolidateFn;
+
+  // Persist immediately so the SQLite file is created on first load.
+  // Without this, the file only appears after the first memory write.
+  try {
+    (backend as any).persist?.();
+  } catch {
+    // Non-fatal — continue even if persist fails
+  }
 
   let harness = db0.harness({
     agentId: "pi",
@@ -80,126 +98,150 @@ export async function createDb0PiExtension(
 
     pi.registerTool({
       name: "db0_memory_write",
+      label: "DB0 Memory Write",
       description:
         "Store a fact in persistent memory. Use 'user' scope for preferences that persist across sessions. Use 'session' scope for temporary context.",
-      inputSchema: {
-        type: "object",
+      parameters: {
+        type: "object" as const,
         properties: {
-          content: { type: "string", description: "The fact to remember" },
+          content: { type: "string" as const, description: "The fact to remember" },
           scope: {
-            type: "string",
+            type: "string" as const,
             enum: ["user", "session", "task", "agent"],
             default: "user",
             description: "Memory scope",
           },
           tags: {
-            type: "array",
-            items: { type: "string" },
+            type: "array" as const,
+            items: { type: "string" as const },
             description: "Optional tags",
           },
           supersedes: {
-            type: "string",
+            type: "string" as const,
             description: "ID of a memory to supersede",
           },
         },
         required: ["content"],
       },
-      execute: async (args) => {
-        const content = args.content as string;
-        const scope = (args.scope as string) ?? "user";
+      execute: async (_toolCallId, params) => {
+        const content = params.content as string;
+        const scope = (params.scope as string) ?? "user";
         const embedding = await embeddingFn(content);
         const entry = await harness.memory().write({
           content,
           scope: scope as "user" | "session" | "task" | "agent",
           embedding,
-          tags: args.tags as string[] | undefined,
-          supersedes: args.supersedes as string | undefined,
+          tags: params.tags as string[] | undefined,
+          supersedes: params.supersedes as string | undefined,
         });
-        return JSON.stringify({ id: entry.id, content, scope, status: "saved" });
+        return {
+          content: [{ type: "text", text: JSON.stringify({ id: entry.id, content, scope, status: "saved" }) }],
+        };
       },
     });
 
     pi.registerTool({
       name: "db0_memory_search",
+      label: "DB0 Memory Search",
       description: "Search memories by meaning. Returns the most relevant memories.",
-      inputSchema: {
-        type: "object",
+      parameters: {
+        type: "object" as const,
         properties: {
-          query: { type: "string", description: "What to search for" },
-          limit: { type: "number", default: 5, description: "Max results" },
+          query: { type: "string" as const, description: "What to search for" },
+          limit: { type: "number" as const, default: 5, description: "Max results" },
         },
         required: ["query"],
       },
-      execute: async (args) => {
-        const query = args.query as string;
-        const limit = (args.limit as number) ?? 5;
+      execute: async (_toolCallId, params) => {
+        const query = params.query as string;
+        const limit = (params.limit as number) ?? 5;
         const embedding = await embeddingFn(query);
         const results = await harness.memory().search({ embedding, limit });
-        return JSON.stringify(
-          results.map((r) => ({
-            id: r.id,
-            content: r.content,
-            scope: r.scope,
-            score: r.score,
-          })),
-        );
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(
+              results.map((r) => ({
+                id: r.id,
+                content: r.content,
+                scope: r.scope,
+                score: r.score,
+              })),
+            ),
+          }],
+        };
       },
     });
 
     pi.registerTool({
       name: "db0_memory_list",
+      label: "DB0 Memory List",
       description: "List all stored memories.",
-      inputSchema: {
-        type: "object",
+      parameters: {
+        type: "object" as const,
         properties: {
           scope: {
-            type: "string",
+            type: "string" as const,
             enum: ["user", "session", "task", "agent"],
             description: "Filter by scope",
           },
         },
       },
-      execute: async (args) => {
-        const scope = args.scope as "user" | "session" | "task" | "agent" | undefined;
+      execute: async (_toolCallId, params) => {
+        const scope = params.scope as "user" | "session" | "task" | "agent" | undefined;
         const memories = await harness.memory().list(scope);
-        return JSON.stringify(
-          memories.map((m) => ({
-            id: m.id,
-            content: m.content,
-            scope: m.scope,
-            status: m.status,
-          })),
-        );
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(
+              memories.map((m) => ({
+                id: m.id,
+                content: m.content,
+                scope: m.scope,
+                status: m.status,
+              })),
+            ),
+          }],
+        };
       },
     });
 
     // ── Lifecycle Hooks ──
 
     // Inject relevant memories into context before each agent turn
-    pi.on("before_agent_start", async () => {
+    pi.on("before_agent_start", async (event) => {
       const memories = await harness.memory().list("user");
       if (memories.length === 0) return;
 
       const ctx = await harness.context().pack("current coding task", { tokenBudget });
       if (ctx.count > 0) {
-        // Pi's before_agent_start allows injecting system content
-        // The extension will prepend memories to the context
         await harness.log().append({
           event: "context.injected",
           level: "info",
           data: { count: ctx.count, tokens: ctx.estimatedTokens },
         });
+
+        const systemPrompt = event.systemPrompt as string;
+        const memoryText = `\n\n## Memory (from previous sessions)\n${
+          (ctx.chunks || []).map((c: any) => `- ${c.content}`).join("\n")
+        }\n`;
+        return { systemPrompt: systemPrompt + memoryText };
       }
     });
 
     // Extract facts from assistant responses after each turn
-    pi.on("turn_end", async (_event: unknown, ctx: unknown) => {
-      const turnCtx = ctx as { message?: { content?: string } } | undefined;
-      const content = turnCtx?.message?.content;
-      if (typeof content !== "string") return;
+    pi.on("turn_end", async (event) => {
+      const content = (event as any).message?.content;
+      if (!content || !Array.isArray(content)) return;
+
+      const textBlocks = content
+        .filter((b: any) => b?.type === "text" && b.text)
+        .map((b: any) => String(b.text));
+
+      if (textBlocks.length === 0) return;
 
       const extraction = harness.extraction();
-      const facts = await extraction.extract(content);
+      const facts = await extraction.extract(textBlocks.join("\n"));
       for (const fact of facts) {
         await harness.context().ingest(fact.content, {
           scope: fact.scope,
@@ -223,7 +265,6 @@ export async function createDb0PiExtension(
 
     // Clean up on shutdown
     pi.on("session_shutdown", async () => {
-      // Run reconciliation before closing
       try {
         await harness.context().reconcile();
       } catch {
