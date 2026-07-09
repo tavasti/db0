@@ -24,6 +24,11 @@
   "license": "MIT",
   "dependencies": {
     "@db0-ai/core": "0.3.0",
-    "@db0-ai/backends-sqlite": "0.3.0"
+    "@db0-ai/backends-sqlite": "0.3.0",
+    "typebox": "^1.0.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typescript": "^5.0.0"
   }
 }
